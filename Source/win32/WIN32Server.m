@@ -1720,6 +1720,21 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
 		[GSCurrentServer() postEvent: e atStart: YES];
 		should_handle_cursor = NO;
 	      }
+	    else
+	      {
+		TRACKMOUSEEVENT tme;
+
+		/* The pointer moved from the caption into the client area.
+		   The gui already handles it, so the client's first move
+		   won't ask for WM_MOUSELEAVE: ask for it here, or leaving
+		   the window from the client area says nothing and a view's
+		   mouse-exited (a tool tip's hide) never comes. */
+		tme.cbSize = sizeof(tme);
+		tme.dwFlags = TME_LEAVE;
+		tme.hwndTrack = hwnd;
+		tme.dwHoverTime = 0;
+		TrackMouseEvent(&tme);
+	      }
 	  }
 	break;
       case WM_NCLBUTTONDOWN:  //MOUSE
