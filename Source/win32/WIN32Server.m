@@ -1629,6 +1629,16 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
       case WM_SYSKEYDOWN:  //KEYBOARD
         NSDebugLLog(@"NSEvent", @"Got Message %s for %d", "SYSKEYDOWN", hwnd);
         ev = process_key_event(self, hwnd, wParam, lParam, NSKeyDown);
+        /* Alt+F4 (bit 29: Alt is down) is also Windows': DefWindowProcW
+           turns it into WM_SYSCOMMAND SC_CLOSE, then WM_CLOSE. */
+        if (wParam == VK_F4 && (lParam & (1 << 29)))
+          {
+            if (ev != nil)
+              {
+                [GSCurrentServer() postEvent: ev atStart: NO];
+              }
+            return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+          }
         break;
       case WM_SYSKEYUP:  //KEYBOARD
         NSDebugLLog(@"NSEvent", @"Got Message %s for %d", "SYSKEYUP", hwnd);
