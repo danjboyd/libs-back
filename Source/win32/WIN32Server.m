@@ -155,6 +155,8 @@ static int guiPlacesWindow = 0;
 static NSEvent *process_key_event(WIN32Server *svr, 
                                   HWND hwnd, WPARAM wParam, 
                                   LPARAM lParam, NSEventType eventType);
+static NSEvent *process_char_event(WIN32Server *svr, HWND hwnd,
+                                   WPARAM wParam, LPARAM lParam);
 static NSEvent *process_caption_mouse_event(WIN32Server *svr, HWND hwnd,
   LPARAM lParam, NSEventType eventType, WPARAM hit);
 static NSEvent *process_mouse_event(WIN32Server *svr, 
@@ -1851,6 +1853,11 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
         
       case WM_CHAR:
         NSDebugLog(@"WM_CHAR: hwnd: %p wParam: %p lParam: %p\n", hwnd, wParam, lParam);
+        /* Typed text comes from here, as Windows composed it (dead keys,
+           AltGr, the emoji panel's VK_PACKET), not from the key-down. */
+        ev = process_char_event(self, hwnd, wParam, lParam);
+        if (ev == nil)
+          flags._eventHandled = YES;  // a control character: sent already
         break;
         
       case WM_INPUTLANGCHANGEREQUEST:
@@ -3035,6 +3042,87 @@ mask_for_keystate(BYTE *keyState)
   return eventFlags;
 }
 
+/* Text keys (doubled ' and " on Windows): a key-down that types text
+   sends no event; the WM_CHAR that TranslateMessage makes from it does,
+   with the key-down's virtual key. Keys sent from the key-down (Return,
+   Tab, shortcuts) give control characters there, which are dropped. */
+static WPARAM deferredKey = 0;
+static unsigned int deferredScan = 0;
+static unichar pendingHighSurrogate = 0;
+
+static NSString *
+key_characters_ignoring_modifiers(WPARAM vk, unsigned int scan)
+{
+  BYTE blankKeyState[256];
+  unichar unicode[5];
+  int result;
+
+  memset(blankKeyState, 0, sizeof(blankKeyState));
+  result = ToUnicodeEx(vk, scan, blankKeyState, unicode, 5, 4,
+                       GetKeyboardLayout(0));
+  if (result < 0)
+    result = 1;  // a dead key: its own character
+  return [NSString stringWithCharacters: unicode length: result];
+}
+
+static NSEvent*
+process_char_event(WIN32Server *svr, HWND hwnd, WPARAM wParam, LPARAM lParam)
+{
+  unichar c[2];
+  unsigned int length = 0;
+  BYTE keyState[256];
+  unsigned int eventFlags;
+  NSString *keys, *ukeys;
+  WPARAM vk;
+  DWORD pos;
+  int windowNumber;
+
+  if (wParam < 0x20 || wParam == 0x7f)
+    return nil;  // control characters come from the key-down
+  if (wParam >= 0xD800 && wParam <= 0xDBFF)
+    {
+      pendingHighSurrogate = (unichar)wParam;
+      return nil;
+    }
+  if (wParam >= 0xDC00 && wParam <= 0xDFFF)
+    {
+      if (pendingHighSurrogate == 0)
+        return nil;
+      c[length++] = pendingHighSurrogate;
+    }
+  pendingHighSurrogate = 0;
+  c[length++] = (unichar)wParam;
+  keys = [NSString stringWithCharacters: c length: length];
+
+  vk = deferredKey;
+  if (vk != 0)
+    ukeys = key_characters_ignoring_modifiers(vk, deferredScan);
+  else
+    ukeys = keys;  // VK_PACKET (the emoji panel, SendInput): no key
+  deferredKey = 0;
+
+  GetKeyboardState(keyState);
+  eventFlags = mask_for_keystate(keyState);
+  if (eventFlags & NSShiftKeyMask)
+    ukeys = [ukeys uppercaseString];
+
+  pos = GetMessagePos();
+  windowNumber = [[NSApp keyWindow] windowNumber];
+  if (windowNumber == 0)
+    windowNumber = (int)hwnd;
+  return [NSEvent keyEventWithType: NSKeyDown
+                          location: MSWindowPointToGS(svr, hwnd,
+                                      GET_X_LPARAM(pos), GET_Y_LPARAM(pos))
+                     modifierFlags: eventFlags
+                         timestamp: GetMessageTime() / 1000.0f
+                      windowNumber: windowNumber
+                           context: GSCurrentContext()
+                        characters: keys
+       charactersIgnoringModifiers: ukeys
+                         isARepeat: (lParam & (1 << 30)) != 0
+                           keyCode: vk];
+}
+
 static NSEvent*
 process_key_event(WIN32Server *svr, HWND hwnd, WPARAM wParam, LPARAM lParam, NSEventType eventType)
 {
@@ -3115,33 +3203,32 @@ process_key_event(WIN32Server *svr, HWND hwnd, WPARAM wParam, LPARAM lParam, NSE
     }
   else
     {
-      BYTE blankKeyState[256];
-      int i = 0;
-
-      // initialize blank key state array....
-      for(i = 0; i < 256; i++)
-        blankKeyState[i] = 0;
-
       scan = ((lParam >> 16) & 0xFF);
-      result = ToUnicodeEx(wParam, scan, keyState, unicode, 5, 0, GetKeyboardLayout(0));
-      if (result == -1)
+      /* wFlags 4: look, without changing the keyboard's dead-key state.
+         TranslateMessage keeps that state and composes WM_CHAR from it;
+         a ToUnicodeEx that changed it here as well gave doubled or lost
+         characters (' and " twice, accents gone). */
+      result = ToUnicodeEx(wParam, scan, keyState, unicode, 5, 4,
+                           GetKeyboardLayout(0));
+      if (eventType == NSKeyDown && (lParam & (1 << 29)) == 0
+        && (result < 0 || (result > 0 && unicode[0] >= 0x20
+                           && unicode[0] != 0x7f)))
         {
-          // A non spacing accent key was found, we still try to use the result 
-          result = 1;
+          /* Text (a dead key included): WM_CHAR sends it, as Windows
+             composes it. Remember the key for that event. */
+          deferredKey = wParam;
+          deferredScan = scan;
+          return nil;
         }
+      if (result < 0)
+        result = 1;  // a dead key's key-up: its own character, as before
+      /* Anything else (a shortcut such as Ctrl+C, Alt+key) is sent now.
+         Its WM_CHAR, if any, is a control character, which
+         process_char_event drops; Alt+key gives WM_SYSCHAR instead. */
       keys = [NSString  stringWithCharacters: unicode length: result];
 
-      // Now get the characters with a blank keyboard state so that
-      // no modifiers are applied.
-      result = ToUnicodeEx(wParam, scan, blankKeyState, unicode, 5, 0, GetKeyboardLayout(0));
-      //NSLog(@"To Unicode resulted in %d with %d", result, unicode[0]);
-      if (result == -1)
-        {
-          // A non spacing accent key was found, we still try to use the result 
-          result = 1;
-          NSWarnMLog(@"To Unicode resulted in -1 with: 0x%4.4X\n", unicode[0]);
-        }
-      ukeys = [NSString  stringWithCharacters: unicode  length: result];
+      // Now get the characters with no modifiers applied.
+      ukeys = key_characters_ignoring_modifiers(wParam, scan);
     }
   
   if (eventFlags & NSShiftKeyMask)
