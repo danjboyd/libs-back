@@ -3544,7 +3544,28 @@ process_mouse_event(WIN32Server *svr, HWND hwnd, WPARAM wParam, LPARAM lParam,
 
   if (eventType == NSScrollWheel)
     {
-      float delta = GET_WHEEL_DELTA_WPARAM(wParam) / 120.0;
+      float delta = GET_WHEEL_DELTA_WPARAM(wParam) / (float)WHEEL_DELTA;
+      UINT lines = 3;
+
+      /* A notch scrolls as many lines (characters, sideways) as the user
+         set in Windows' mouse settings, 3 unless changed, as in Windows'
+         own apps; NSScrollView scrolls a line for each 1 of the delta. A
+         touchpad's smaller deltas scroll in proportion. "One screen at a
+         time" scrolls a page, as Alt with the wheel does. */
+      if (SystemParametersInfoW(uMsg == WM_MOUSEWHEEL ? SPI_GETWHEELSCROLLLINES
+                                                      : SPI_GETWHEELSCROLLCHARS,
+                                0, &lines, 0) == FALSE)
+        {
+          lines = 3;
+        }
+      if (lines == WHEEL_PAGESCROLL)
+        {
+          eventFlags |= NSAlternateKeyMask;
+        }
+      else
+        {
+          delta *= lines;
+        }
       if (uMsg == WM_MOUSEWHEEL)
         deltaY = delta;
       else
