@@ -3216,7 +3216,11 @@ process_key_event(WIN32Server *svr, HWND hwnd, WPARAM wParam, LPARAM lParam, NSE
          characters (' and " twice, accents gone). */
       result = ToUnicodeEx(wParam, scan, keyState, unicode, 5, 4,
                            GetKeyboardLayout(0));
-      if (eventType == NSKeyDown && (lParam & (1 << 29)) == 0
+      /* Alt alone (bit 29, no Ctrl) is a shortcut, sent now. Ctrl with Alt
+         is AltGr (German @ { [ \u20ac): text, so WM_CHAR sends it like any
+         other; sending it here too typed it twice. */
+      if (eventType == NSKeyDown
+        && ((lParam & (1 << 29)) == 0 || (keyState[VK_CONTROL] & 0x80))
         && (result < 0 || (result > 0 && unicode[0] >= 0x20
                            && unicode[0] != 0x7f)))
         {
