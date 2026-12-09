@@ -47,6 +47,9 @@
 #include <AppKit/NSCursor.h>
 #include <AppKit/NSText.h>
 #include <AppKit/NSTextField.h>
+#include <AppKit/NSTextView.h>
+#include <AppKit/NSLayoutManager.h>
+#include <AppKit/NSTextContainer.h>
 #include <AppKit/DPSOperators.h>
 #include <GNUstepGUI/GSTheme.h>
 #include <GNUstepGUI/GSTrackingRect.h>
@@ -1310,6 +1313,75 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
   return 0;
 }
 
+/* Puts the IME's composition and candidate windows at the caret of the
+   text view being typed in, as Windows' own text boxes do. Left alone, the
+   IME puts them at the window's top-left corner, far from the text (a CJK
+   user's candidate list over the window's toolbar). */
+static void
+WIN32IMEPlaceAtCaret(HWND hwnd)
+{
+  NSWindow *window = GSWindowWithNumber((int)(intptr_t)hwnd);
+  id responder = [window firstResponder];
+  NSTextView *view;
+  NSLayoutManager *layout;
+  NSTextContainer *container;
+  NSRange selected;
+  NSRect caret;
+  RECT screen;
+  POINT topLeft;
+  POINT bottomRight;
+  HIMC immc;
+  COMPOSITIONFORM composition;
+  CANDIDATEFORM candidate;
+
+  if (window == nil || [responder isKindOfClass: [NSTextView class]] == NO)
+    {
+      return;
+    }
+  view = (NSTextView *)responder;
+  layout = [view layoutManager];
+  container = [view textContainer];
+  selected = [view selectedRange];
+  if (layout == nil || container == nil || selected.location == NSNotFound)
+    {
+      return;
+    }
+  caret = [layout insertionPointRectForCharacterIndex: selected.location
+                                      inTextContainer: container];
+  caret.origin.x += [view textContainerOrigin].x;
+  caret.origin.y += [view textContainerOrigin].y;
+  caret = [view convertRect: caret toView: nil];
+  caret.origin = [window convertBaseToScreen: caret.origin];
+  screen = GSScreenRectToMS(caret);
+  topLeft.x = screen.left;
+  topLeft.y = screen.top;
+  bottomRight.x = screen.right;
+  bottomRight.y = screen.bottom;
+  ScreenToClient(hwnd, &topLeft);
+  ScreenToClient(hwnd, &bottomRight);
+
+  immc = ImmGetContext(hwnd);
+  if (immc == NULL)
+    {
+      return;
+    }
+  composition.dwStyle = CFS_POINT;
+  composition.ptCurrentPos = topLeft;
+  SetRectEmpty(&composition.rcArea);
+  ImmSetCompositionWindow(immc, &composition);
+  /* The candidate list below the caret, never over the line typed in. */
+  candidate.dwIndex = 0;
+  candidate.dwStyle = CFS_EXCLUDE;
+  candidate.ptCurrentPos.x = topLeft.x;
+  candidate.ptCurrentPos.y = bottomRight.y;
+  candidate.rcArea.left = topLeft.x;
+  candidate.rcArea.top = topLeft.y;
+  candidate.rcArea.right = bottomRight.x;
+  candidate.rcArea.bottom = bottomRight.y;
+  ImmSetCandidateWindow(immc, &candidate);
+  ImmReleaseContext(hwnd, immc);
+}
+
 - (NSEvent*)imeCompositionMessage: (HWND)hwnd : (WPARAM)wParam : (LPARAM)lParam
 {
   NSDebugLog(@"WM_IME_COMPOSITION: hwnd: %p wParam: %p lParam: %p\n", hwnd, wParam, lParam);
@@ -1828,6 +1900,7 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
         IME_INFO_T *imeInfo = (IME_INFO_T*)GetWindowLongPtr(hwnd, IME_INFO);
         if (imeInfo)
           imeInfo->isComposing = YES;
+        WIN32IMEPlaceAtCaret(hwnd);
         break;
       }
       case WM_IME_ENDCOMPOSITION:
@@ -1841,6 +1914,9 @@ LRESULT CALLBACK windowEnumCallback(HWND hwnd, LPARAM lParam)
       case WM_IME_COMPOSITION:
       {
         IME_INFO_T *imeInfo = (IME_INFO_T*)GetWindowLongPtr(hwnd, IME_INFO);
+        /* The caret may have moved since the composition began (a
+           Chinese IME commits part of it and goes on). */
+        WIN32IMEPlaceAtCaret(hwnd);
         if (imeInfo && imeInfo->isComposing)
           ev = [self imeCompositionMessage: hwnd : wParam : lParam];
         break;
